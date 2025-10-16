@@ -2,11 +2,94 @@ name: ci
 on:
   pull_request:
     branches: [ "release/lodge-v1" ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build:
+  backend:
+    name: backend
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Sanity
-        run: echo "ok"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: "requirements.txt"
+
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - name: Syntax check (compile all .py)
+        run: python -m compileall -q app || (echo "Python syntax error" && exit 1)
+
+  frontend:
+    name: frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Detect frontend directory
+        id: paths
+        run: |
+          if [ -f frontend/package.json ]; then
+            echo "dir=frontend" >> $GITHUB_OUTPUT
+          else
+            echo "dir=." >> $GITHUB_OUTPUT
+          fi
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: |
+            frontend/package-lock.json
+            package-lock.json
+
+      - name: Install packages
+        working-directory: ${{ steps.paths.outputs.dir }}
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            echo "No package-lock.json found in $PWD"; exit 1
+          fi
+
+      - name: Build
+        working-directory: ${{ steps.paths.outputs.dir }}
+        run: npm run build
+
+  docker:
+    name: docker
+    runs-on: ubuntu-latest
+    # Only run if Dockerfiles exist (keeps workflow green if you don't use them)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build backend image (no push)
+        if: hashFiles('backend.Dockerfile') != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: backend.Dockerfile
+          push: false
+          tags: local/stockctl-backend:test
+
+      - name: Build frontend image (no push)
+        if: hashFiles('frontend.Dockerfile') != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: frontend.Dockerfile
+          push: false
+          tags: local/stockctl-frontend:test
